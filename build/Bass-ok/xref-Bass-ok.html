@@ -24,6 +24,7 @@ imports:
  &#8226;   <a href="#codecs">codecs</a>
  &#8226;   <a href="#collections">collections</a>
  &#8226;   <a href="#copyreg">copyreg</a>
+ &#8226;   <a href="#ctypes">ctypes</a>
  &#8226;   <a href="#encodings">encodings</a>
  &#8226;   <a href="#encodings.aliases">encodings.aliases</a>
  &#8226;   <a href="#encodings.ascii">encodings.ascii</a>
@@ -147,10 +148,12 @@ imports:
  &#8226;   <a href="#encodings.uu_codec">encodings.uu_codec</a>
  &#8226;   <a href="#encodings.zlib_codec">encodings.zlib_codec</a>
  &#8226;   <a href="#enum">enum</a>
+ &#8226;   <a href="#fractions">fractions</a>
  &#8226;   <a href="#functools">functools</a>
  &#8226;   <a href="#genericpath">genericpath</a>
  &#8226;   <a href="#heapq">heapq</a>
  &#8226;   <a href="#io">io</a>
+ &#8226;   <a href="#json">json</a>
  &#8226;   <a href="#keyword">keyword</a>
  &#8226;   <a href="#linecache">linecache</a>
  &#8226;   <a href="#locale">locale</a>
@@ -161,11 +164,16 @@ imports:
  &#8226;   <a href="#os">os</a>
  &#8226;   <a href="#pathlib">pathlib</a>
  &#8226;   <a href="#pedalboard">pedalboard</a>
+ &#8226;   <a href="#pedalboard.Bitcrush">pedalboard.Bitcrush</a>
  &#8226;   <a href="#pedalboard.Compressor">pedalboard.Compressor</a>
+ &#8226;   <a href="#pedalboard.HighShelfFilter">pedalboard.HighShelfFilter</a>
+ &#8226;   <a href="#pedalboard.HighpassFilter">pedalboard.HighpassFilter</a>
  &#8226;   <a href="#pedalboard.Limiter">pedalboard.Limiter</a>
  &#8226;   <a href="#pedalboard.LowShelfFilter">pedalboard.LowShelfFilter</a>
  &#8226;   <a href="#pedalboard.LowpassFilter">pedalboard.LowpassFilter</a>
  &#8226;   <a href="#pedalboard.PeakFilter">pedalboard.PeakFilter</a>
+ &#8226;   <a href="#pedalboard.PitchShift">pedalboard.PitchShift</a>
+ &#8226;   <a href="#pedalboard.Reverb">pedalboard.Reverb</a>
  &#8226;   <a href="#pedalboard._pedalboard">pedalboard._pedalboard</a>
  &#8226;   <a href="#pedalboard.io">pedalboard.io</a>
  &#8226;   <a href="#pedalboard.io.AudioFile">pedalboard.io.AudioFile</a>
@@ -5312,6 +5320,7 @@ imports:
 imported by:
     <a href="#_pyrepl._minimal_curses">_pyrepl._minimal_curses</a>
  &#8226;   <a href="#_pyrepl.windows_console">_pyrepl.windows_console</a>
+ &#8226;   <a href="#bassok_gui.py">bassok_gui.py</a>
  &#8226;   <a href="#ctypes._aix">ctypes._aix</a>
  &#8226;   <a href="#ctypes._endian">ctypes._endian</a>
  &#8226;   <a href="#ctypes.macholib">ctypes.macholib</a>
@@ -8974,7 +8983,8 @@ imports:
   </div>
   <div class="import">
 imported by:
-    <a href="#statistics">statistics</a>
+    <a href="#bassok_gui.py">bassok_gui.py</a>
+ &#8226;   <a href="#statistics">statistics</a>
 
   </div>
 
@@ -10539,7 +10549,8 @@ imports:
   </div>
   <div class="import">
 imported by:
-    <a href="#charset_normalizer.models">charset_normalizer.models</a>
+    <a href="#bassok_gui.py">bassok_gui.py</a>
+ &#8226;   <a href="#charset_normalizer.models">charset_normalizer.models</a>
  &#8226;   <a href="#importlib.metadata">importlib.metadata</a>
  &#8226;   <a href="#json.decoder">json.decoder</a>
  &#8226;   <a href="#json.encoder">json.encoder</a>
@@ -19800,11 +19811,16 @@ imported by:
 imports:
     <a href="#'pedalboard_native.utils'">'pedalboard_native.utils'</a>
  &#8226;   <a href="#numpy">numpy</a>
+ &#8226;   <a href="#pedalboard.Bitcrush">pedalboard.Bitcrush</a>
  &#8226;   <a href="#pedalboard.Compressor">pedalboard.Compressor</a>
+ &#8226;   <a href="#pedalboard.HighShelfFilter">pedalboard.HighShelfFilter</a>
+ &#8226;   <a href="#pedalboard.HighpassFilter">pedalboard.HighpassFilter</a>
  &#8226;   <a href="#pedalboard.Limiter">pedalboard.Limiter</a>
  &#8226;   <a href="#pedalboard.LowShelfFilter">pedalboard.LowShelfFilter</a>
  &#8226;   <a href="#pedalboard.LowpassFilter">pedalboard.LowpassFilter</a>
  &#8226;   <a href="#pedalboard.PeakFilter">pedalboard.PeakFilter</a>
+ &#8226;   <a href="#pedalboard.PitchShift">pedalboard.PitchShift</a>
+ &#8226;   <a href="#pedalboard.Reverb">pedalboard.Reverb</a>
  &#8226;   <a href="#pedalboard._pedalboard">pedalboard._pedalboard</a>
  &#8226;   <a href="#pedalboard.version">pedalboard.version</a>
  &#8226;   <a href="#pedalboard_native">pedalboard_native</a>
@@ -19823,8 +19839,44 @@ imported by:
 </div>
 
 <div class="node">
+  <a name="pedalboard.Bitcrush"></a>
+  <a target="code" href="" type="text/plain"><tt>pedalboard.Bitcrush</tt></a>
+<span class="moduletype">MissingModule</span>  <div class="import">
+imported by:
+    <a href="#bassok_gui.py">bassok_gui.py</a>
+ &#8226;   <a href="#pedalboard">pedalboard</a>
+
+  </div>
+
+</div>
+
+<div class="node">
   <a name="pedalboard.Compressor"></a>
   <a target="code" href="" type="text/plain"><tt>pedalboard.Compressor</tt></a>
+<span class="moduletype">MissingModule</span>  <div class="import">
+imported by:
+    <a href="#bassok_gui.py">bassok_gui.py</a>
+ &#8226;   <a href="#pedalboard">pedalboard</a>
+
+  </div>
+
+</div>
+
+<div class="node">
+  <a name="pedalboard.HighShelfFilter"></a>
+  <a target="code" href="" type="text/plain"><tt>pedalboard.HighShelfFilter</tt></a>
+<span class="moduletype">MissingModule</span>  <div class="import">
+imported by:
+    <a href="#bassok_gui.py">bassok_gui.py</a>
+ &#8226;   <a href="#pedalboard">pedalboard</a>
+
+  </div>
+
+</div>
+
+<div class="node">
+  <a name="pedalboard.HighpassFilter"></a>
+  <a target="code" href="" type="text/plain"><tt>pedalboard.HighpassFilter</tt></a>
 <span class="moduletype">MissingModule</span>  <div class="import">
 imported by:
     <a href="#bassok_gui.py">bassok_gui.py</a>
@@ -19873,6 +19925,30 @@ imported by:
 <div class="node">
   <a name="pedalboard.PeakFilter"></a>
   <a target="code" href="" type="text/plain"><tt>pedalboard.PeakFilter</tt></a>
+<span class="moduletype">MissingModule</span>  <div class="import">
+imported by:
+    <a href="#bassok_gui.py">bassok_gui.py</a>
+ &#8226;   <a href="#pedalboard">pedalboard</a>
+
+  </div>
+
+</div>
+
+<div class="node">
+  <a name="pedalboard.PitchShift"></a>
+  <a target="code" href="" type="text/plain"><tt>pedalboard.PitchShift</tt></a>
+<span class="moduletype">MissingModule</span>  <div class="import">
+imported by:
+    <a href="#bassok_gui.py">bassok_gui.py</a>
+ &#8226;   <a href="#pedalboard">pedalboard</a>
+
+  </div>
+
+</div>
+
+<div class="node">
+  <a name="pedalboard.Reverb"></a>
+  <a target="code" href="" type="text/plain"><tt>pedalboard.Reverb</tt></a>
 <span class="moduletype">MissingModule</span>  <div class="import">
 imported by:
     <a href="#bassok_gui.py">bassok_gui.py</a>

@@ -9,8 +9,11 @@ echo [1/2] Installing packages (first time takes a few minutes)...
 %PY% -m pip install numpy scipy pedalboard sounddevice soundfile pyinstaller
 if errorlevel 1 goto fail
 
+set ICON=
+if exist bass-ok.ico set ICON=--icon bass-ok.ico
+
 echo [2/2] Building Bass-ok.exe ...
-%PY% -m PyInstaller --noconfirm --clean --onefile --noconsole --name Bass-ok --collect-all pedalboard --collect-all sounddevice --collect-all soundfile bassok_gui.py
+%PY% -m PyInstaller --noconfirm --clean --onefile --noconsole %ICON% --name Bass-ok --collect-all pedalboard --collect-all sounddevice --collect-all soundfile bassok_gui.py
 if errorlevel 1 goto fail
 
 echo.
