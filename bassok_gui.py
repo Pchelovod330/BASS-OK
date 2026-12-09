@@ -11,6 +11,10 @@ Bass-ok v3: живое превью, много параметров, выбор
 """
 import json
 import os
+import shutil
+import subprocess
+import tempfile
+import time
 import math
 from fractions import Fraction
 import sys
@@ -21,7 +25,7 @@ from tkinter import ttk, filedialog, messagebox
 
 import numpy as np
 import sounddevice as sd
-from scipy.signal import butter, correlate, resample_poly, sosfilt, sosfiltfilt, welch
+from scipy.signal import butter, correlate, istft, resample_poly, sosfilt, sosfiltfilt, stft, welch
 from pedalboard import (LowShelfFilter, PeakFilter, HighShelfFilter, HighpassFilter,
                         Compressor, Limiter, LowpassFilter, PitchShift, Reverb, Bitcrush)
 from pedalboard.io import AudioFile
@@ -457,6 +461,185 @@ def match_settings(ref, ref_sr, tgt, tgt_sr, strength=1.0):
     return {k: round(v, 1) + 0.0 for k, v in out.items()}  # +0.0 убирает «-0.0»
 
 
+def _voice_chunk(seg, sr, nper=4096, hop=1024):
+    """Голос в куске трека: то, что в стерео стоит по центру (одинаково громко и в фазе)."""
+    kw = dict(fs=sr, window="hann", nperseg=nper, noverlap=nper - hop)
+    f, _, left = stft(seg[0], boundary="zeros", padded=True, **kw)
+    _, _, right = stft(seg[1], boundary="zeros", padded=True, **kw)
+    al, ar = np.abs(left), np.abs(right)
+    sim = np.minimum(al, ar) / (np.maximum(al, ar) + 1e-9)           # одинаковая громкость
+    phase = np.real(left * np.conj(right)) / (al * ar + 1e-9)        # одинаковая фаза
+    centre = np.clip(sim * np.clip(phase, 0, 1), 0, 1) ** 2
+    top = max(sr / 2, 14001.0)
+    w = np.interp(f, [0, 100, 220, 8000, 14000, top], [0, 0, 1, 1, 0.35, 0.1])  # без баса и кика
+    _, v = istft(centre * w[:, None] * (left + right) / 2, boundary=True, **kw)
+    out = np.zeros(seg.shape[1], np.float32)
+    m = min(len(v), len(out))
+    out[:m] = v[:m]
+    return out
+
+
+def separate_voice(audio, sr, progress=None):
+    """Грубое разделение по панораме. Возвращает (музыка[2, N], голос[1, N]);
+    музыка + голос в сумме точно равны исходному треку."""
+    n = audio.shape[1]
+    chunk, pad = sr * 15, 8192
+    voice = np.zeros(n, np.float32)
+    for start in range(0, n, chunk):
+        end = min(n, start + chunk)
+        a0, a1 = max(0, start - pad), min(n, end + pad)
+        v = _voice_chunk(audio[:2, a0:a1].astype(np.float32), sr)
+        voice[start:end] = v[start - a0: start - a0 + (end - start)]
+        if progress:
+            progress(end / n)
+    music = (audio[:2] - voice[None, :]).astype(np.float32)
+    return music, voice[None, :]
+
+
+SEP_MODES = {
+    "ИИ: быстрый (MDX-Net, намного точнее)": "ai_fast",
+    "ИИ: лучший (BS-Roformer, дольше)": "ai_best",
+    "По стерео (встроено, грубо)": "stereo",
+}
+AI_MODELS = {
+    "ai_fast": "UVR-MDX-NET-Inst_HQ_3.onnx",
+    "ai_best": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+}
+AI_INSTALL_HINT = (
+    "Для ИИ-режима нужен пакет audio-separator. Открой командную строку (cmd) и выполни:\n\n"
+    'py -m pip install "audio-separator[cpu]"\n\n'
+    "Потом повтори. Первый запуск скачает модель, нужен интернет. "
+    "Пока можно выбрать способ «По стерео».")
+
+# Скрипт запускается отдельным процессом Python: тяжёлая нейросеть не мешает звуку в окне,
+# и это работает даже из собранного exe (если на ПК есть Python с пакетом audio-separator).
+AI_SCRIPT = r"""
+import sys, json
+from audio_separator.separator import Separator
+src, out_dir, model, model_dir, sr = sys.argv[1:6]
+sep = Separator(output_dir=out_dir, output_format="WAV", model_file_dir=model_dir,
+                sample_rate=int(sr))
+sep.load_model(model_filename=model)
+files = sep.separate(src)
+print("BASSOK_RESULT " + json.dumps(files))
+"""
+
+
+def find_python():
+    """Какой Python запускать для ИИ-разделения."""
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    for name in ("py", "python3", "python"):  # «py» первым: «python» в Windows может быть заглушкой
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def fit_audio(a, sr_from, sr_to, n, channels=2):
+    """Приводит дорожку к частоте, длине и числу каналов основного трека."""
+    a = np.asarray(a, dtype=np.float32)
+    if a.shape[0] == 1 and channels == 2:
+        a = np.vstack([a, a])
+    elif a.shape[0] >= 2 and channels == 1:
+        a = a[:2].mean(axis=0, keepdims=True)
+    a = a[:channels]
+    if sr_from != sr_to:
+        fr = Fraction(sr_to, sr_from).limit_denominator(1000)
+        a = resample_poly(a, fr.numerator, fr.denominator, axis=1).astype(np.float32)
+    if a.shape[1] >= n:
+        a = a[:, :n]
+    else:
+        a = np.pad(a, ((0, 0), (0, n - a.shape[1])))
+    return np.ascontiguousarray(a)
+
+
+def run_ai_separation(audio, sr, model, python_cmd, work_dir, script=AI_SCRIPT,
+                      write=None, read=None):
+    """Разделение нейросетью. Возвращает (музыка, голос) той же длины, что и трек."""
+    write = write or write_audio
+    read = read or decode
+    work = Path(work_dir)
+    src, out_dir = work / "input.wav", work / "out"
+    out_dir.mkdir(exist_ok=True)
+    stereo = audio if audio.shape[0] == 2 else np.vstack([audio[:1], audio[:1]])
+    write(str(src), sr, np.ascontiguousarray(stereo, dtype=np.float32))
+    model_dir = Path.home() / ".bass-ok-models"
+    model_dir.mkdir(exist_ok=True)
+    cmd = [python_cmd, "-c", script, str(src), str(out_dir), model, str(model_dir), str(sr)]
+    try:
+        proc = subprocess.run(cmd, cwd=str(work), capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as e:
+        raise RuntimeError(f"Не удалось запустить Python: {e}")
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        if "No module named 'audio_separator'" in err or 'No module named "audio_separator"' in err:
+            raise RuntimeError(AI_INSTALL_HINT)
+        raise RuntimeError("ИИ-разделение не удалось:\n" + err[-600:])
+    files = []
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("BASSOK_RESULT "):
+            files = json.loads(line[len("BASSOK_RESULT "):])
+    paths = []
+    for f in files:
+        p = Path(f)
+        for cand in (p, work / p, out_dir / p.name, work / p.name):
+            if cand.is_file():
+                paths.append(cand)
+                break
+    if not paths:  # запасной вариант: просто смотрим, что появилось в папках
+        paths = [p for p in sorted(list(out_dir.glob("*.wav")) + list(work.glob("*.wav")))
+                 if p.name != "input.wav"]
+    vocals = next((p for p in paths if "(vocals)" in p.name.lower()), None)
+    inst = next((p for p in paths if "(instrumental)" in p.name.lower()), None)
+    if inst is None:
+        inst = next((p for p in paths if p != vocals), None)
+    if vocals is None or inst is None:
+        raise RuntimeError("ИИ не вернул ожидаемые файлы (голос и музыка).")
+    n, ch = audio.shape[1], audio.shape[0]
+    v, v_sr, _ = read(str(vocals))
+    m, m_sr, _ = read(str(inst))
+    return fit_audio(m, m_sr, sr, n, ch), fit_audio(v, v_sr, sr, n, ch)
+
+
+def export_source(audio, env, stems, lo, hi, voice, music):
+    """Что сохранять: смесь голоса и музыки (если трек разделён) и только выбранный кусок."""
+    src = audio
+    if stems is not None and (voice != 1.0 or music != 1.0):
+        src = (stems[0] * music + stems[1] * voice).astype(np.float32)
+    return np.ascontiguousarray(src[:, lo:hi]), np.ascontiguousarray(env[lo:hi])
+
+
+def apply_fades(res, sr, fade_in, fade_out):
+    n = res.shape[1]
+    a, b = min(int(fade_in * sr), n), min(int(fade_out * sr), n)
+    if a > 0:
+        res[:, :a] *= np.linspace(0, 1, a, dtype=np.float32)
+    if b > 0:
+        res[:, n - b:] *= np.linspace(1, 0, b, dtype=np.float32)
+    return res
+
+
+def fmt_clock(t):
+    return f"{int(t // 60)}:{t % 60:04.1f}"
+
+
+def write_audio(out, sr, audio):
+    """Пишет файл. Для mp3 сначала пробует высокое качество VBR V0, иначе настройки по умолчанию."""
+    ch = audio.shape[0]
+    if str(out).lower().endswith(".mp3"):
+        try:
+            with AudioFile(str(out), "w", sr, ch, quality="V0") as f:
+                f.write(audio)
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    with AudioFile(str(out), "w", sr, ch) as f:
+        f.write(audio)
+
+
 def render(audio, env, sr, in_scale, p, normalize):
     """Обработка всего трека той же цепочкой (для сохранения)."""
     p = dict(p)
@@ -521,6 +704,19 @@ def apply_theme(root, pal):
            darkcolor=[("disabled", SURFACE), ("active", HOVER)],
            foreground=[("disabled", MUTED)])
 
+    # кнопки-вкладки
+    for name, bgc, fgc, fnt in (("Tab.TButton", BG, MUTED, (FONT, 10)),
+                                ("TabOn.TButton", SURFACE, ACC, (FONT, 10, "bold"))):
+        st.configure(name, background=bgc, foreground=fgc, bordercolor=bgc, lightcolor=bgc,
+                     darkcolor=bgc, borderwidth=0, relief="flat", padding=(8, 7), font=fnt,
+                     focuscolor=bgc)
+    st.map("Tab.TButton", background=[("active", HOVER)], foreground=[("active", TEXT)],
+           bordercolor=[("active", HOVER)], lightcolor=[("active", HOVER)],
+           darkcolor=[("active", HOVER)])
+    st.map("TabOn.TButton", background=[("active", SURFACE)], foreground=[("active", ACC)],
+           bordercolor=[("active", SURFACE)], lightcolor=[("active", SURFACE)],
+           darkcolor=[("active", SURFACE)])
+
     # ползунки: одинаковая тонкая рамка, чтобы не было светлых и тёмных краёв
     for name, edge in (("Horizontal.TScale", BG), ("Card.Horizontal.TScale", CARD)):
         st.configure(name, background=ACC, troughcolor=LINE, bordercolor=edge,
@@ -579,6 +775,35 @@ class Ctrl:
         self.set = set_
 
 
+def build_tabs(parent, names, cols=4):
+    """Вкладки кнопками в несколько рядов: помещаются всегда, ничего не обрезается.
+    Возвращает (список страниц, функция показать(i))."""
+    bar = ttk.Frame(parent)
+    bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+    holder = ttk.Frame(parent)
+    holder.grid(row=1, column=0, sticky="nsew")
+    holder.columnconfigure(0, weight=1)
+    pages, buttons = [], []
+
+    def show(i):
+        pages[i].tkraise()
+        for j, b in enumerate(buttons):
+            b.configure(style="TabOn.TButton" if j == i else "Tab.TButton")
+
+    for i, name in enumerate(names):
+        page = ttk.Frame(holder, style="Card.TFrame", padding=(18, 14))
+        page.grid(row=0, column=0, sticky="nsew")  # все страницы в одной клетке, видна верхняя
+        pages.append(page)
+        btn = ttk.Button(bar, text=name, style="Tab.TButton", takefocus=False,
+                         command=lambda i=i: show(i))
+        btn.grid(row=i // cols, column=i % cols, sticky="ew", padx=2, pady=2)
+        buttons.append(btn)
+    for c in range(cols):
+        bar.columnconfigure(c, weight=1, uniform="tab")
+    show(0)
+    return pages, show
+
+
 def jump_scale(scale, on_press=None):
     """Клик по ползунку сразу переносит бегунок в эту точку, дальше можно тянуть."""
 
@@ -634,6 +859,14 @@ class App:
         self.total = 0
         self.out_ch = 2
 
+        self.stems = None
+        self._sep_running = False
+        self._sep_note = ""
+        self._sep_t0 = 0.0
+        self.trim_lo = 0
+        self.trim_hi = 0
+        self.trim_ctrls = {}
+        self._trim_busy = False
         self.pos = 0
         self.playing = False
         self.seeking = False
@@ -717,18 +950,12 @@ class App:
         self.make_check(vol, 3, "keep_pitch", "Сохранять высоту тона (экспериментально)", False)
 
         # вкладки с настройками
-        nb = ttk.Notebook(top)
-        nb.grid(row=5, column=0, pady=(14, 8), sticky="ew")
-
-        t1, t2, t3, t4, t5, t6, t7 = (
-            ttk.Frame(nb, style="Card.TFrame", padding=(18, 14)) for _ in range(7))
-        nb.add(t1, text="Бас")
-        nb.add(t2, text="Дисторшн")
-        nb.add(t3, text="Тембр")
-        nb.add(t4, text="Стерео")
-        nb.add(t7, text="Глитч")
-        nb.add(t5, text="Выход")
-        nb.add(t6, text="Подгонка")
+        tabs_box = ttk.Frame(top)
+        tabs_box.grid(row=5, column=0, pady=(14, 8), sticky="ew")
+        tabs_box.columnconfigure(0, weight=1)
+        (t1, t2, t3, t4, t5, t7, t8, t6), self.show_tab = build_tabs(
+            tabs_box, ["Бас", "Дисторшн", "Тембр", "Эффекты",
+                       "Выход", "Голос", "Обрезка", "Подгонка"])
 
         r = 0
         r = self.make_slider(t1, r, "boost", "Буст баса (low-shelf), дБ", -12, 40, 0, "{:.1f}")
@@ -776,10 +1003,49 @@ class App:
         r = self.make_slider(t4, r, "reverb_damp", "Глушение верхов в ревербе", 0, 100, 50,
                              "{:.0f}%")
 
-        r = 0
-        r = self.make_slider(t7, r, "bitcrush", "Биткраш (глубина звука)", 4, 16, 16, fmt_bits)
-        r = self.make_slider(t7, r, "gate", "Рубка звука (гейт), глубина", 0, 100, 0, "{:.0f}%")
-        r = self.make_slider(t7, r, "gate_hz", "Частота рубки, Гц", 1, 32, 8, "{:.1f}", "log")
+        r = self.make_slider(t4, r, "bitcrush", "Биткраш (глубина звука)", 4, 16, 16, fmt_bits)
+        r = self.make_slider(t4, r, "gate", "Рубка звука (гейт), глубина", 0, 100, 0, "{:.0f}%")
+        r = self.make_slider(t4, r, "gate_hz", "Частота рубки, Гц", 1, 32, 8, "{:.1f}", "log")
+
+        # --- голос и музыка ---
+        ttk.Label(t7, style="Card.Muted.TLabel", wraplength=480, justify="left",
+                  text="Делит трек на голос и музыку. «ИИ» работает через нейросеть и справляется "
+                       "намного лучше, но нужен пакет audio-separator, интернет при первом запуске "
+                       "и пара минут. «По стерео» встроен и работает сразу, но грубо: голос ищется "
+                       "по центру панорамы.").grid(row=0, column=0, columnspan=3, sticky="w",
+                                                    pady=(0, 8))
+        self.make_combo(t7, 1, "sep_mode", "Способ разделения", SEP_MODES,
+                        "ИИ: быстрый (MDX-Net, намного точнее)", width=36)
+        self.sep_btn = ttk.Button(t7, text="Разделить на голос и музыку", style="Accent.TButton",
+                                  command=self.separate_start)
+        self.sep_btn.grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 8))
+        self.make_slider(t7, 3, "voice", "Голос", 0, 200, 100, "{:.0f}%")
+        self.make_slider(t7, 4, "music", "Музыка", 0, 200, 100, "{:.0f}%")
+        qb = ttk.Frame(t7, style="Card.TFrame")
+        qb.grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        for i, (txt, v, m) in enumerate((("Минус (без голоса)", 0, 100),
+                                         ("Только голос", 100, 0), ("Сбросить", 100, 100))):
+            ttk.Button(qb, text=txt, style="Soft.TButton",
+                       command=lambda v=v, m=m: self.set_mix(v, m)).grid(
+                row=0, column=i, padx=(0, 8))
+
+        # --- обрезка ---
+        ttk.Label(t8, style="Card.Muted.TLabel", wraplength=480, justify="left",
+                  text="Выбери кусок трека: плеер будет крутить только его, и сохранится тоже "
+                       "только он. Во время проигрывания можно нажать «Начало здесь» и "
+                       "«Конец здесь» в нужные моменты.").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        self.make_trim_slider(t8, 1, "Начало", "start")
+        self.make_trim_slider(t8, 2, "Конец", "end")
+        tb = ttk.Frame(t8, style="Card.TFrame")
+        tb.grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 8))
+        for i, (txt, cmd) in enumerate((("⇤  Начало здесь", lambda: self.trim_here("start")),
+                                        ("Конец здесь  ⇥", lambda: self.trim_here("end")),
+                                        ("Сбросить", self.trim_reset))):
+            ttk.Button(tb, text=txt, style="Soft.TButton", command=cmd).grid(
+                row=0, column=i, padx=(0, 8))
+        self.make_slider(t8, 4, "fade_in", "Плавное начало при сохранении", 0, 10, 0, "{:.1f} с")
+        self.make_slider(t8, 5, "fade_out", "Плавный конец при сохранении", 0, 10, 0, "{:.1f} с")
 
         ttk.Label(t6, style="Card.Muted.TLabel", wraplength=480, justify="left",
                   text="Открой основной трек, потом выбери трек-образец: программа сравнит "
@@ -881,18 +1147,145 @@ class App:
             row=row, column=col, columnspan=3, sticky="w", pady=4, padx=padx)
         self.ctrls[key] = Ctrl(var.get, var.set)
 
-    def make_combo(self, parent, row, key, label, mapping, default):
+    def make_combo(self, parent, row, key, label, mapping, default, width=22):
         var = tk.StringVar(value=default)
         var.trace_add("write", lambda *_: self.sync())
         ttk.Label(parent, text=label, width=36,
                   style="Card.TLabel" if self._is_card(parent) else "TLabel").grid(
             row=row, column=0, sticky="w", pady=4)
         cb = ttk.Combobox(parent, textvariable=var, values=list(mapping), state="readonly",
-                          width=22)
+                          width=width)
         cb.grid(row=row, column=1, sticky="w", padx=10)
         self.combos.append(cb)
         rev = {v: k for k, v in mapping.items()}
         self.ctrls[key] = Ctrl(lambda: mapping[var.get()], lambda v: var.set(rev[v]))
+
+    # ---------- обрезка ----------
+    def make_trim_slider(self, parent, row, label, which):
+        var = tk.DoubleVar(value=0.0)
+        lbl = ttk.Label(parent, width=10, anchor="e", style="Card.Muted.TLabel")
+        ttk.Label(parent, text=label, width=36, style="Card.TLabel").grid(
+            row=row, column=0, sticky="w", pady=4)
+        scale = ttk.Scale(parent, from_=0, to=1, variable=var, length=240,
+                          style="Card.Horizontal.TScale")
+        scale.grid(row=row, column=1, padx=10)
+        jump_scale(scale)
+        lbl.grid(row=row, column=2, sticky="e")
+        self.trim_ctrls[which] = (var, scale, lbl)
+        var.trace_add("write", lambda *_: self.on_trim_change(which))
+        lbl.config(text=fmt_clock(0))
+
+    def on_trim_change(self, which):
+        var, _scale, lbl = self.trim_ctrls[which]
+        t = var.get()
+        lbl.config(text=fmt_clock(t))
+        if self._trim_busy or self.audio is None:
+            return
+        sr, gap = self.sr, BLOCK * 4  # кусок не короче нескольких блоков
+        self._trim_busy = True
+        try:
+            if which == "start":
+                lo = max(0, min(int(round(t * sr)), self.trim_hi - gap))
+                self.trim_lo = lo
+                if abs(lo / sr - t) > 1e-6:
+                    var.set(lo / sr)
+                if self.pos < lo:
+                    self.pos = float(lo)
+            else:
+                hi = min(self.total, max(int(round(t * sr)), self.trim_lo + gap))
+                self.trim_hi = hi
+                if abs(hi / sr - t) > 1e-6:
+                    var.set(hi / sr)
+        finally:
+            self._trim_busy = False
+
+    def trim_here(self, which):
+        if self.audio is None:
+            self.show_info("Сначала открой трек кнопкой «Открыть трек…».")
+            return
+        self.trim_ctrls[which][0].set(min(self.pos, self.total) / self.sr)
+
+    def trim_reset(self):
+        if self.audio is None:
+            return
+        self.trim_ctrls["start"][0].set(0.0)
+        self.trim_ctrls["end"][0].set(self.total / self.sr)
+
+    # ---------- голос и музыка ----------
+    def set_mix(self, voice, music):
+        if self.stems is None:
+            self.status.set("Сначала нажми «Разделить на голос и музыку».")
+            return
+        self.ctrls["voice"].set(voice)
+        self.ctrls["music"].set(music)
+
+    def separate_start(self):
+        if self.audio is None:
+            self.show_info("Сначала открой трек кнопкой «Открыть трек…».")
+            return
+        if self._sep_running:
+            return
+        mode = self.ctrls["sep_mode"].get()
+        audio, sr = self.audio, self.sr
+        if mode == "stereo":
+            if audio.shape[0] < 2:
+                self.show_info("Трек моно: по положению в стерео голос отделить нельзя. "
+                               "Выбери способ «ИИ».")
+                return
+
+            def job():
+                def progress(frac):
+                    self._sep_note = f"Разделение по стерео: {int(frac * 100)}%"
+                self._sep_note = "Разделение по стерео: 0%"
+                return separate_voice(audio, sr, progress)
+        else:
+            python_cmd = find_python()
+            if python_cmd is None:
+                self.show_info("Не найден Python: для ИИ-режима он нужен. Поставь Python с "
+                               "python.org (с галочкой Add to PATH) и пакет audio-separator.")
+                return
+            model = AI_MODELS[mode]
+
+            def job():
+                self._sep_note = ("ИИ разделяет трек (при первом запуске скачивается модель, "
+                                  "это может занять несколько минут)")
+                with tempfile.TemporaryDirectory(prefix="bassok_") as tmp:
+                    return run_ai_separation(audio, sr, model, python_cmd, tmp)
+
+        self._sep_running = True
+        self._sep_t0 = time.time()
+        self.sep_btn.config(state="disabled")
+        self._sep_tick()
+
+        def work():
+            try:
+                stems = job()
+                self.root.after(0, lambda: self.separate_done(audio, stems))
+            except Exception as e:  # noqa: BLE001
+                self.root.after(0, lambda: self.separate_failed(e))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _sep_tick(self):
+        if not self._sep_running:
+            return
+        el = int(time.time() - self._sep_t0)
+        self.status.set(f"{self._sep_note}… {el // 60}:{el % 60:02d}")
+        self.root.after(500, self._sep_tick)
+
+    def separate_done(self, audio, stems):
+        self._sep_running = False
+        self.sep_btn.config(state="normal")
+        if audio is not self.audio:  # трек успели сменить
+            return
+        self.stems = stems
+        self.status.set("Готово. Двигай «Голос» и «Музыка» или нажми «Минус (без голоса)».")
+
+    def separate_failed(self, err):
+        self._sep_running = False
+        self.sep_btn.config(state="normal")
+        self.status.set("Не удалось разделить трек")
+        self.show_error(str(err))
 
     # ---------- собственная полоса окна ----------
     def build_titlebar(self, shell):
@@ -1227,6 +1620,16 @@ class App:
         self.out_ch = audio.shape[0]
         self.engine = Engine(sr, self.out_ch, in_scale)
         self.pos = 0
+        self.stems = None
+        self.ctrls["voice"].set(100)
+        self.ctrls["music"].set(100)
+        self.trim_lo, self.trim_hi = 0, self.total
+        self._trim_busy = True
+        for which, val in (("start", 0.0), ("end", self.total / sr)):
+            var, scale, _lbl = self.trim_ctrls[which]
+            scale.configure(to=self.total / sr)
+            var.set(val)
+        self._trim_busy = False
         self.seek.configure(to=self.total / sr)
         self.seek_var.set(0)
         self.name_lbl.config(text=path.name, foreground=self.pal["TEXT"])
@@ -1272,31 +1675,34 @@ class App:
             self.stream = None
 
     # ---------- плеер ----------
-    def get_block(self, n, speed=1.0):
-        """Берёт n выходных сэмплов; при speed != 1 читает источник быстрее/медленнее
-        с линейной интерполяцией (меняется и скорость, и высота тона)."""
-        total, pos = self.total, self.pos
+    def get_block(self, n, speed=1.0, voice=1.0, music=1.0):
+        """Берёт n выходных сэмплов из выбранного куска трека по кругу. При speed != 1 читает
+        источник быстрее/медленнее с линейной интерполяцией (меняется и скорость, и тон).
+        Если трек разделён на голос и музыку, смешивает их с заданной громкостью."""
+        lo, hi = self.trim_lo, self.trim_hi
+        span = hi - lo
+        pos = self.pos
+        if pos < lo or pos >= hi:
+            pos = float(lo)
+        idx = lo + (pos - lo + np.arange(n) * speed) % span
         if speed == 1.0 and pos == int(pos):
-            pos = int(pos)
-            end = pos + n
-            if end <= total:
-                blk = self.audio[:, pos:end]
-                env = self.env[pos:end]
-                self.pos = end % total
-            else:
-                k = total - pos
-                blk = np.concatenate((self.audio[:, pos:], self.audio[:, :n - k]), axis=1)
-                env = np.concatenate((self.env[pos:], self.env[:n - k]))
-                self.pos = n - k
-            return blk, env
-        idx = (pos + np.arange(n) * speed) % total
-        i0 = np.floor(idx).astype(np.int64)
-        fr = (idx - i0).astype(np.float32)
-        i1 = (i0 + 1) % total
-        blk = self.audio[:, i0] * (1 - fr) + self.audio[:, i1] * fr
-        env = self.env[i0] * (1 - fr) + self.env[i1] * fr
-        self.pos = float((pos + n * speed) % total)
-        return blk.astype(np.float32), env.astype(np.float32)
+            i0 = idx.astype(np.int64)
+
+            def take(a):
+                return a[..., i0]
+        else:
+            i0 = np.floor(idx).astype(np.int64)
+            fr = (idx - i0).astype(np.float32)
+            i1 = np.where(i0 + 1 >= hi, lo, i0 + 1)
+
+            def take(a):
+                return a[..., i0] * (1 - fr) + a[..., i1] * fr
+        self.pos = float(lo + (pos - lo + n * speed) % span)
+        if self.stems is not None and (voice != 1.0 or music != 1.0):
+            blk = take(self.stems[0]) * music + take(self.stems[1]) * voice
+        else:
+            blk = take(self.audio)
+        return np.asarray(blk, dtype=np.float32), np.asarray(take(self.env), dtype=np.float32)
 
     def callback(self, outdata, frames, time_info, status):
         try:
@@ -1304,7 +1710,8 @@ class App:
                 outdata.fill(0)
                 return
             p = self.p
-            blk, env = self.get_block(frames, p["speed"] / 100.0)
+            blk, env = self.get_block(frames, p["speed"] / 100.0, p["voice"] / 100.0,
+                                      p["music"] / 100.0)
             out = self.engine.process(blk, env, p)
             out = out * (p["volume"] / 100.0)
             np.clip(out, -1.0, 1.0, out=out)
@@ -1323,7 +1730,8 @@ class App:
 
     def on_seek_release(self, _event):
         if self.total:
-            self.pos = float(min(self.seek_var.get() * self.sr, self.total - 1))
+            self.pos = float(min(max(self.seek_var.get() * self.sr, self.trim_lo),
+                                 self.trim_hi - 1))
         self.seeking = False
 
     @staticmethod
@@ -1350,24 +1758,27 @@ class App:
             return
         out = filedialog.asksaveasfilename(
             title="Сохранить трек",
-            defaultextension=".wav",
+            defaultextension=".mp3",
             initialdir=str(self.path.parent),
-            initialfile=self.path.stem + "_destroyed.wav",
-            filetypes=[("WAV", "*.wav"), ("MP3", "*.mp3"), ("FLAC", "*.flac")],
+            initialfile=self.path.stem + "_destroyed.mp3",
+            filetypes=[("MP3", "*.mp3"), ("WAV", "*.wav"), ("FLAC", "*.flac")],
         )
         if not out:
             return
         p = dict(self.p)
         normalize = bool(self.norm_var.get())
-        audio, env, sr, in_scale = self.audio, self.env, self.sr, self.in_scale
+        audio, env = export_source(self.audio, self.env, self.stems, self.trim_lo, self.trim_hi,
+                                   p["voice"] / 100.0, p["music"] / 100.0)
+        sr, in_scale = self.sr, self.in_scale
+        fade_in, fade_out = p["fade_in"], p["fade_out"]
         self.save_btn.config(state="disabled")
         self.status.set("Сохранение… (играть можно дальше)")
 
         def work():
             try:
                 res = render(audio, env, sr, in_scale, p, normalize)
-                with AudioFile(out, "w", sr, res.shape[0]) as f:
-                    f.write(res)
+                res = apply_fades(res, sr, fade_in, fade_out)
+                write_audio(out, sr, res)
                 msg = f"Сохранено: {out}"
             except Exception as e:  # noqa: BLE001
                 msg = f"Ошибка сохранения: {e}"
