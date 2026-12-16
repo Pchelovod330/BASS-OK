@@ -663,6 +663,146 @@ def render(audio, env, sr, in_scale, p, normalize):
     return out.astype(np.float32)
 
 
+# ======================= микс из нескольких треков =======================
+def audio_duration(path):
+    """Длина файла в секундах (или None, если не удалось узнать)."""
+    try:
+        if sf is not None:
+            return float(sf.info(str(path)).duration)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        with AudioFile(str(path)) as f:
+            return f.frames / f.samplerate
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def fmt_hms(sec):
+    sec = int(round(sec))
+    h, m, s = sec // 3600, sec % 3600 // 60, sec % 60
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def load_for_mix(path):
+    audio, sr, in_scale, env, _decoder, _lag = load_track(path)
+    return audio, sr, in_scale, env
+
+
+class MixWriter:
+    """Пишет микс кусками, чтобы часовой трек не лежал целиком в памяти."""
+
+    def __init__(self, out, sr):
+        self.f = None
+        if str(out).lower().endswith(".mp3"):
+            try:
+                self.f = AudioFile(str(out), "w", sr, 2, quality="V0")
+            except Exception:  # noqa: BLE001
+                self.f = None
+        if self.f is None:
+            self.f = AudioFile(str(out), "w", sr, 2)
+
+    def write(self, a):
+        if a.shape[1]:
+            self.f.write(np.ascontiguousarray(a, dtype=np.float32))
+
+    def close(self):
+        self.f.close()
+
+
+def _to_stereo(a):
+    return np.vstack([a, a]) if a.shape[0] == 1 else a[:2]
+
+
+def trim_edges(a, thresh=0.003):
+    """Убирает тишину в начале и в конце (порог около -50 дБ)."""
+    idx = np.flatnonzero(np.max(np.abs(a), axis=0) > thresh)
+    return a if idx.size == 0 else a[:, idx[0]: idx[-1] + 1]
+
+
+def level_track(a, target_db=-16.0):
+    """Подгоняет среднюю громкость трека к общей (не более чем на +-12 дБ)."""
+    rms = float(np.sqrt(np.mean(a.astype(np.float64) ** 2)))
+    if rms < 1e-6:
+        return a
+    return a * float(np.clip(db(target_db) / rms, 0.25, 4.0))
+
+
+def soft_limit(a, sr):
+    try:
+        a = np.ascontiguousarray(Limiter(threshold_db=-1.0, release_ms=100.0)(a, sr),
+                                 dtype=np.float32)
+    except Exception:  # noqa: BLE001
+        pass
+    return np.clip(a, -0.99, 0.99)
+
+
+def build_mix(paths, open_writer, loader, p, opts, progress=None, fx=None):
+    """Склеивает треки в один микс с плавными переходами. Возвращает длину микса в секундах.
+    opts: xfade (сек), level (выровнять громкость), trim (обрезать тишину), fx (обработка)."""
+    fx = fx or render
+    writer = sr_out = None
+    tail = None
+    nf = written = 0
+
+    def emit(a):
+        nonlocal written
+        writer.write(a)
+        written += a.shape[1]
+
+    try:
+        for i, path in enumerate(paths):
+            name = Path(path).name
+            if progress:
+                progress(i, len(paths), "загрузка")
+            try:
+                audio, sr, in_scale, env = loader(path)
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(f"Не удалось прочитать «{name}»: {e}")
+            if opts.get("fx"):
+                if progress:
+                    progress(i, len(paths), "обработка")
+                audio = fx(audio, env, sr, in_scale, p, False)
+            audio = _to_stereo(np.asarray(audio, dtype=np.float32))
+            if sr_out is None:
+                sr_out = sr
+                writer = open_writer(sr_out)
+                nf = int(round(max(0.0, opts.get("xfade", 0)) * sr_out))
+                tail = np.zeros((2, 0), np.float32)
+            elif sr != sr_out:
+                fr = Fraction(sr_out, sr).limit_denominator(1000)
+                audio = resample_poly(audio, fr.numerator, fr.denominator,
+                                      axis=1).astype(np.float32)
+            if opts.get("trim", True):
+                audio = trim_edges(audio)
+            if audio.shape[1] < 2:
+                continue  # пустой трек
+            if opts.get("level", True):
+                audio = level_track(audio)
+            audio = soft_limit(audio, sr_out)
+
+            t = tail.shape[1]
+            if t:  # переход: конец прошлого трека плавно уходит, начало этого плавно приходит
+                m = min(t, audio.shape[1] // 2)
+                if t > m:
+                    emit(tail[:, :t - m])
+                    tail = tail[:, t - m:]
+                ramp = np.linspace(0, 1, m, dtype=np.float32) * (np.pi / 2)
+                emit(tail * np.cos(ramp) + audio[:, :m] * np.sin(ramp))
+                rest = audio[:, m:]
+            else:
+                rest = audio
+            keep = min(nf, rest.shape[1])  # хвост для перехода в следующий трек
+            emit(rest[:, :rest.shape[1] - keep])
+            tail = rest[:, rest.shape[1] - keep:]
+        if tail is not None:
+            emit(tail)
+    finally:
+        if writer is not None:
+            writer.close()
+    return written / sr_out if sr_out else 0.0
+
+
 # ======================= оформление =======================
 def apply_theme(root, pal):
     BG, CARD, SURFACE, HOVER = pal["BG"], pal["CARD"], pal["SURFACE"], pal["BTN_HOVER"]
@@ -734,6 +874,16 @@ def apply_theme(root, pal):
            background=[("selected", BG), ("active", BG)],
            lightcolor=[("selected", BG)], bordercolor=[("selected", BG)],
            font=[("selected", (FONT, 10, "bold"))])
+
+    # список треков (микс)
+    st.configure("Treeview", background=SURFACE, fieldbackground=SURFACE, foreground=TEXT,
+                 bordercolor=SURFACE, lightcolor=SURFACE, darkcolor=SURFACE, borderwidth=0,
+                 rowheight=26)
+    st.map("Treeview", background=[("selected", ACC)], foreground=[("selected", "#FFFFFF")])
+    st.configure("Treeview.Heading", background=CARD, foreground=MUTED, borderwidth=0,
+                 relief="flat", bordercolor=CARD, lightcolor=CARD, darkcolor=CARD,
+                 padding=(6, 4))
+    st.map("Treeview.Heading", background=[("active", CARD)], foreground=[("active", TEXT)])
 
     # галочки
     for name, bgc in (("TCheckbutton", BG), ("Card.TCheckbutton", CARD)):
@@ -953,9 +1103,9 @@ class App:
         tabs_box = ttk.Frame(top)
         tabs_box.grid(row=5, column=0, pady=(14, 8), sticky="ew")
         tabs_box.columnconfigure(0, weight=1)
-        (t1, t2, t3, t4, t5, t7, t8, t6), self.show_tab = build_tabs(
-            tabs_box, ["Бас", "Дисторшн", "Тембр", "Эффекты",
-                       "Выход", "Голос", "Обрезка", "Подгонка"])
+        (t1, t2, t3, t4, t5, t7, t8, t9, t6), self.show_tab = build_tabs(
+            tabs_box, ["Бас", "Дисторшн", "Тембр", "Эффекты", "Выход",
+                       "Голос", "Обрезка", "Микс", "Подгонка"], cols=5)
 
         r = 0
         r = self.make_slider(t1, r, "boost", "Буст баса (low-shelf), дБ", -12, 40, 0, "{:.1f}")
@@ -1046,6 +1196,42 @@ class App:
                 row=0, column=i, padx=(0, 8))
         self.make_slider(t8, 4, "fade_in", "Плавное начало при сохранении", 0, 10, 0, "{:.1f} с")
         self.make_slider(t8, 5, "fade_out", "Плавный конец при сохранении", 0, 10, 0, "{:.1f} с")
+
+        # --- микс из нескольких треков ---
+        self.mix_items = []
+        self._mix_running = False
+        self._mix_note = ""
+        self._mix_t0 = 0.0
+        self._mix_last_xf = None
+        self.mix_tree = ttk.Treeview(t9, columns=("name", "dur"), show="headings", height=4,
+                                     selectmode="browse")
+        self.mix_tree.heading("name", text="Трек")
+        self.mix_tree.heading("dur", text="Длина")
+        self.mix_tree.column("name", width=420, anchor="w")
+        self.mix_tree.column("dur", width=80, anchor="e")
+        self.mix_tree.grid(row=0, column=0, columnspan=3, sticky="ew")
+        self.mix_total = ttk.Label(t9, text="Треков нет", style="Card.Muted.TLabel")
+        self.mix_total.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 6))
+        mb = ttk.Frame(t9, style="Card.TFrame")
+        mb.grid(row=2, column=0, columnspan=3, sticky="w")
+        for i, (txt, cmd) in enumerate((("Добавить треки…", self.mix_add),
+                                        ("Убрать", self.mix_remove),
+                                        ("▲", lambda: self.mix_move(-1)),
+                                        ("▼", lambda: self.mix_move(1)),
+                                        ("Очистить", self.mix_clear))):
+            ttk.Button(mb, text=txt, style="Soft.TButton", command=cmd).grid(
+                row=0, column=i, padx=(0, 6))
+        self.make_slider(t9, 3, "mix_xfade", "Плавный переход между треками", 0, 30, 8,
+                         "{:.0f} с")
+        chk = ttk.Frame(t9, style="Card.TFrame")
+        chk.grid(row=4, column=0, columnspan=3, sticky="w")
+        self.make_check(chk, 0, "mix_level", "Выровнять громкость", True, col=0)
+        self.make_check(chk, 0, "mix_trim", "Обрезать тишину по краям", True, col=3, padx=(16, 0))
+        self.make_check(chk, 1, "mix_fx", "Применить текущие настройки обработки к каждому треку",
+                        False, col=0)
+        self.mix_btn = ttk.Button(t9, text="Собрать микс…", style="Accent.TButton",
+                                  command=self.mix_start)
+        self.mix_btn.grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
         ttk.Label(t6, style="Card.Muted.TLabel", wraplength=480, justify="left",
                   text="Открой основной трек, потом выбери трек-образец: программа сравнит "
@@ -1579,6 +1765,9 @@ class App:
         if not self.ready:
             return
         self.p = {k: c.get() for k, c in self.ctrls.items()}
+        if hasattr(self, "mix_total") and self.p.get("mix_xfade") != self._mix_last_xf:
+            self._mix_last_xf = self.p.get("mix_xfade")
+            self.mix_update_total()
 
     # ---------- выбор и загрузка трека ----------
     def choose_track(self):
@@ -1789,6 +1978,111 @@ class App:
     def save_done(self, msg):
         self.save_btn.config(state="normal")
         self.status.set(msg)
+
+    # ---------- микс ----------
+    def mix_update_total(self):
+        n = len(self.mix_items)
+        if not n:
+            self.mix_total.config(text="Треков нет")
+            return
+        total = sum(it["dur"] or 0 for it in self.mix_items)
+        est = total - (n - 1) * float(self.ctrls["mix_xfade"].get())
+        self.mix_total.config(text=f"{n} тр., в миксе будет примерно {fmt_hms(max(est, 0))}")
+
+    def mix_refresh(self, select=None):
+        self.mix_tree.delete(*self.mix_tree.get_children())
+        for i, it in enumerate(self.mix_items):
+            dur = fmt_hms(it["dur"]) if it["dur"] else "?"
+            self.mix_tree.insert("", "end", iid=str(i),
+                                 values=(f"{i + 1}. {Path(it['path']).name}", dur))
+        if select is not None and 0 <= select < len(self.mix_items):
+            self.mix_tree.selection_set(str(select))
+        self.mix_update_total()
+
+    def mix_selected(self):
+        sel = self.mix_tree.selection()
+        return int(sel[0]) if sel else None
+
+    def mix_add(self):
+        paths = filedialog.askopenfilenames(
+            title="Добавь треки для микса",
+            filetypes=[("Аудио", "*.mp3 *.wav *.flac *.ogg *.aiff *.m4a *.aac"),
+                       ("Все файлы", "*.*")])
+        for path in paths:
+            self.mix_items.append({"path": path, "dur": audio_duration(path)})
+        self.mix_refresh(select=len(self.mix_items) - 1 if paths else None)
+
+    def mix_remove(self):
+        i = self.mix_selected()
+        if i is None:
+            return
+        self.mix_items.pop(i)
+        self.mix_refresh(select=min(i, len(self.mix_items) - 1))
+
+    def mix_move(self, d):
+        i = self.mix_selected()
+        if i is None or not 0 <= i + d < len(self.mix_items):
+            return
+        self.mix_items[i], self.mix_items[i + d] = self.mix_items[i + d], self.mix_items[i]
+        self.mix_refresh(select=i + d)
+
+    def mix_clear(self):
+        self.mix_items.clear()
+        self.mix_refresh()
+
+    def mix_start(self):
+        if self._mix_running:
+            return
+        if len(self.mix_items) < 2:
+            self.show_info("Добавь в список минимум два трека.")
+            return
+        out = filedialog.asksaveasfilename(
+            title="Сохранить микс", defaultextension=".mp3", initialfile="mix.mp3",
+            filetypes=[("MP3", "*.mp3"), ("WAV", "*.wav"), ("FLAC", "*.flac")])
+        if not out:
+            return
+        paths = [it["path"] for it in self.mix_items]
+        p = dict(self.p)
+        p["ab"] = False
+        opts = dict(xfade=float(p["mix_xfade"]), level=bool(p["mix_level"]),
+                    trim=bool(p["mix_trim"]), fx=bool(p["mix_fx"]))
+
+        def progress(i, n, note):
+            self._mix_note = f"Микс: трек {i + 1} из {n} ({note})"
+
+        self._mix_running = True
+        self._mix_t0 = time.time()
+        self._mix_note = "Микс: подготовка"
+        self.mix_btn.config(state="disabled")
+        self._mix_tick()
+
+        def work():
+            try:
+                seconds = build_mix(paths, lambda sr: MixWriter(out, sr), load_for_mix, p, opts,
+                                    progress)
+                self.root.after(0, lambda: self.mix_done(out, seconds))
+            except Exception as e:  # noqa: BLE001
+                self.root.after(0, lambda: self.mix_failed(e))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _mix_tick(self):
+        if not self._mix_running:
+            return
+        el = int(time.time() - self._mix_t0)
+        self.status.set(f"{self._mix_note}… {el // 60}:{el % 60:02d}")
+        self.root.after(500, self._mix_tick)
+
+    def mix_done(self, out, seconds):
+        self._mix_running = False
+        self.mix_btn.config(state="normal")
+        self.status.set(f"Микс готов ({fmt_hms(seconds)}): {out}")
+
+    def mix_failed(self, err):
+        self._mix_running = False
+        self.mix_btn.config(state="normal")
+        self.status.set("Не удалось собрать микс")
+        self.show_error(str(err))
 
     def on_close(self):
         self.playing = False
